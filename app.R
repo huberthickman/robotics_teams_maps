@@ -1,5 +1,5 @@
 # app.R
-# install.packages(c("shiny","readxl","dplyr","stringr","leaflet","htmltools","tidygeocoder","DT"))
+# install.packages(c("shiny","readxl","dplyr","stringr","leaflet","htmltools","tidygeocoder","DT","shinybusy"))
 
 library(shiny)
 library(readxl)
@@ -9,15 +9,15 @@ library(leaflet)
 library(htmltools)
 library(tidygeocoder)
 library(DT)
+library(shinybusy)
 
 # ---------- Hard-coded inputs ----------
 FILE_PATH  <- "RE-V5RC-25-9933-Teams-2025-09-26.xls"  # change if needed
-SHEET_NAME <- NULL   # NULL = use first sheet; or set to "Sheet1"
-USE_LATLON <- FALSE  # TRUE if your sheet already has Lat/Lon columns
-LAT_COL    <- "Latitude"   # only used when USE_LATLON=TRUE
-LON_COL    <- "Longitude"  # only used when USE_LATLON=TRUE
-# Optional: persist geocodes between runs (writes an RDS next to the app)
-GEO_CACHE_FILE <- "geocode_cache.rds"
+SHEET_NAME <- NULL   # NULL = first sheet
+USE_LATLON <- FALSE  # TRUE if sheet already has Lat/Lon
+LAT_COL    <- "Latitude"
+LON_COL    <- "Longitude"
+GEO_CACHE_FILE <- "geocode_cache.rds"  # persistent cache between runs
 
 `%||%` <- function(a, b) if (is.null(a) || is.na(a)) b else a
 
@@ -32,15 +32,14 @@ find_col <- function(cols, patterns) {
 }
 
 read_sheet <- function(path, sheet = NULL) {
-  if (is.null(sheet)) {
-    sheet <- excel_sheets(path = path)[1]
-  }
+  if (is.null(sheet)) sheet <- excel_sheets(path = path)[1]
   suppressWarnings(read_excel(path, sheet = sheet))
 }
 
 load_geo_cache <- function() {
   if (file.exists(GEO_CACHE_FILE)) {
-    tryCatch(readRDS(GEO_CACHE_FILE), error = function(e) tibble(location_std=character(), lat=numeric(), lon=numeric()))
+    tryCatch(readRDS(GEO_CACHE_FILE),
+             error = function(e) tibble(location_std=character(), lat=numeric(), lon=numeric()))
   } else tibble(location_std=character(), lat=numeric(), lon=numeric())
 }
 
@@ -50,43 +49,28 @@ save_geo_cache <- function(cache_tbl) {
 
 # ---------- UI ----------
 ui <- fluidPage(
+  add_busy_spinner(spin = "fading-circle", position = "full-page",
+                   margins = c(0,0), height = "100px", width = "100px"),
   tags$head(tags$style(HTML("
     .leaflet-container { min-height: 75vh; }
     .small-note { color:#666; font-size: 12px; }
   "))),
   titlePanel("Robotics Teams @ Meet — USA Map"),
-  fluidRow(
-    column(
-      4,
-      strong("Source file:"), span(FILE_PATH),
-      br(), span("Sheet: ", SHEET_NAME %||% "(first sheet)"),
-      br(), br(),
-      actionButton("regeo", "Re-geocode All Locations"),
-      tags$p(class = "small-note",
-             "Expected columns (case-insensitive): Team Name, Organization, Location.",
-             br(), "Multiple teams at the same location are combined into one marker; hover shows them all.")
-    ),
-    column(
-      8,
-      leafletOutput("map", height = "75vh"),
-      br(),
-      tabsetPanel(
-        tabPanel("Preview", DTOutput("preview_dt")),
-        tabPanel("Matched Columns", verbatimTextOutput("col_info"))
-      )
-    )
+  leafletOutput("map", height = "75vh"),
+  br(),
+  tabsetPanel(
+    tabPanel("All Data", DTOutput("full_dt")),
+    tabPanel("Matched Columns", verbatimTextOutput("col_info"))
   )
 )
 
 # ---------- Server ----------
 server <- function(input, output, session) {
-  # Read once at startup
   raw_df <- reactive({
     validate(need(file.exists(FILE_PATH), paste0("File not found: ", FILE_PATH)))
     read_sheet(FILE_PATH, SHEET_NAME)
   })
   
-  # Detect key columns
   key_cols <- reactive({
     df <- raw_df()
     cols <- colnames(df)
@@ -107,21 +91,15 @@ server <- function(input, output, session) {
     )
   })
   
-  output$preview_dt <- renderDT({
-    datatable(head(raw_df(), 15), options = list(pageLength = 15, scrollX = TRUE))
+  # Show full dataset instead of just a preview
+  output$full_dt <- renderDT({
+    datatable(raw_df(),
+              options = list(pageLength = 25, scrollX = TRUE),
+              filter = "top")
   })
   
-  # Persistent geocode cache
   geo_cache <- reactiveVal(load_geo_cache())
   
-  observeEvent(input$regeo, {
-    # Clear cache and recompute via map_data() dependency
-    geo_cache(tibble(location_std=character(), lat=numeric(), lon=numeric()))
-    save_geo_cache(geo_cache())
-    showNotification("Cleared geocode cache. Rebuilding after data prep…", type = "message")
-  })
-  
-  # Prepare map data
   map_data <- reactive({
     df <- raw_df()
     cols <- key_cols()
@@ -146,33 +124,31 @@ server <- function(input, output, session) {
                lon = suppressWarnings(as.numeric(df[[LON_COL]]))) %>%
         filter(!is.na(lat), !is.na(lon))
     } else {
-      # Bias to U.S. by appending ', USA' if not already present
-      w <- w %>% mutate(location_std = ifelse(str_detect(.loc, "(?i)\\bUSA|United States\\b"), .loc, paste0(.loc, ", USA")))
+      w <- w %>%
+        mutate(location_std = ifelse(str_detect(.loc, "(?i)\\bUSA|United States\\b"),
+                                     .loc, paste0(.loc, ", USA")))
       
       cache <- geo_cache()
-      
-      # Which locations need geocoding?
-      to_geo <- w %>% distinct(location_std)
-      if (nrow(cache) > 0) {
-        to_geo <- to_geo %>% anti_join(cache, by = "location_std")
-      }
+      to_geo <- w %>% distinct(location_std) %>% anti_join(cache, by = "location_std")
       
       if (nrow(to_geo) > 0) {
-        showNotification(paste("Geocoding", nrow(to_geo), "unique locations…"), type = "message", duration = 5)
         geo_new <- to_geo %>%
-          geocode(address = location_std, method = "arcgis", lat = lat, long = lon, timeout = 10)
+          geocode(address = location_std, method = "arcgis",
+                  lat = lat, long = lon, timeout = 10)
         
-        # Fallback to OSM when ArcGIS misses
         if (any(is.na(geo_new$lat))) {
           miss <- geo_new %>% filter(is.na(lat)) %>% select(location_std)
           if (nrow(miss) > 0) {
-            geo_fix <- miss %>% geocode(address = location_std, method = "osm", lat = lat, long = lon, timeout = 15)
+            geo_fix <- miss %>%
+              geocode(address = location_std, method = "osm",
+                      lat = lat, long = lon, timeout = 15)
             geo_new <- geo_new %>% rows_update(geo_fix, by = "location_std")
           }
         }
         
         cache <- bind_rows(cache, geo_new %>% select(location_std, lat, lon)) %>%
           distinct(location_std, .keep_all = TRUE)
+        
         geo_cache(cache)
         save_geo_cache(cache)
       }
@@ -182,7 +158,6 @@ server <- function(input, output, session) {
         filter(!is.na(lat), !is.na(lon))
     }
     
-    # Aggregate teams at identical coordinates
     w %>%
       group_by(lat, lon, .loc) %>%
       summarise(
@@ -222,8 +197,8 @@ server <- function(input, output, session) {
         radius = ~pmin(16, 6 + 2 * log1p(team_count)),
         stroke = TRUE, weight = 1, fillOpacity = 0.7,
         color = "#444", fillColor = ~pal(team_count),
-        label = ~lapply(label_html, HTML),   # hover
-        popup = ~lapply(label_html, HTML),   # click (same content)
+        label = ~lapply(label_html, HTML),
+        popup = ~lapply(label_html, HTML),
         clusterOptions = markerClusterOptions(
           spiderfyOnEveryZoom = TRUE,
           showCoverageOnHover = FALSE,
